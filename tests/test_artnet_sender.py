@@ -1,0 +1,258 @@
+import json
+import os
+import tempfile
+import time
+import tkinter as tk
+import unittest
+from unittest.mock import patch
+
+import artnet_sender.main as m
+
+
+class TestArtNetSender(unittest.TestCase):
+    def setUp(self):
+        self.sender = m.ArtNetSender()
+
+    def tearDown(self):
+        self.sender.stop()
+
+    def test_make_packet_format(self):
+        dmx = bytearray(512)
+        dmx[0] = 255
+        dmx[511] = 42
+        packet = self.sender.make_packet(0x0123, dmx)
+
+        self.assertEqual(len(packet), 18 + 512)
+        self.assertEqual(packet[:8], b"Art-Net\x00")
+        self.assertEqual(packet[8:10], bytes((0x00, 0x50)))
+        self.assertEqual(packet[10:12], bytes((0x00, 0x0E)))
+        self.assertEqual(packet[14:16], bytes((0x23, 0x01)))
+        self.assertEqual(packet[16:18], bytes((0x02, 0x00)))
+        self.assertEqual(packet[18], 255)
+        self.assertEqual(packet[-1], 42)
+
+    def test_set_value_bounds(self):
+        self.sender.set_value(-1, 1, 100)
+        self.sender.set_value(0, 0, 100)
+        self.sender.set_value(0, 513, 100)
+        self.assertEqual(self.sender.universes, {})
+
+        self.sender.set_value(m.MAX_UNIVERSE, m.MAX_CHANNEL, 999)
+        self.assertEqual(self.sender.universes[m.MAX_UNIVERSE][511], m.MAX_DMX_VALUE)
+
+        self.sender.set_value(m.MAX_UNIVERSE, m.MIN_CHANNEL, -10)
+        self.assertEqual(self.sender.universes[m.MAX_UNIVERSE][0], 0)
+
+    def test_set_ip_validation_and_send_error_recovery(self):
+        self.assertEqual(self.sender.get_status(), ("127.0.0.1", None))
+        self.assertEqual(self.sender.set_ip(" 192.168.1.50 "), "192.168.1.50")
+        self.assertEqual(self.sender.get_status(), ("192.168.1.50", None))
+
+        for bad_ip in ("", "   ", "invalid-ip", "999.1.1.1", "::1"):
+            with self.assertRaises(ValueError):
+                self.sender.set_ip(bad_ip)
+        self.assertEqual(self.sender.get_status()[0], "192.168.1.50")
+
+        class FailingSock:
+            def sendto(self, data, addr):
+                raise OSError("mock network unreachable")
+
+            def close(self):
+                pass
+
+        orig_sock = self.sender.sock
+        self.sender.sock = FailingSock()
+        try:
+            self.sender.set_value(0, 1, 128)
+            time.sleep(0.08)
+            ip, err = self.sender.get_status()
+            self.assertEqual(ip, "192.168.1.50")
+            self.assertIsNotNone(err)
+            self.assertIn("mock network unreachable", err)
+        finally:
+            self.sender.sock = orig_sock
+
+        self.assertEqual(self.sender.set_ip("127.0.0.1"), "127.0.0.1")
+        time.sleep(0.08)
+        self.assertEqual(self.sender.get_status(), ("127.0.0.1", None))
+
+    def test_stop_closes_socket_idempotently(self):
+        self.sender.stop()
+        self.assertFalse(self.sender.running)
+        self.assertEqual(self.sender.sock.fileno(), -1)
+        self.sender.stop()
+
+
+class TestStateJson(unittest.TestCase):
+    def test_parse_pages_and_legacy_faders(self):
+        ip, pages = m.parse_state_data({
+            "target_ip": "192.168.1.50",
+            "pages": [
+                {"faders": [{"channel": 1}]},
+                {
+                    "name": "  Spot  ",
+                    "faders": [{"name": "  Spot 1 ", "universe": 1, "channel": 2, "value": 255}],
+                },
+            ],
+        })
+        self.assertEqual(ip, "192.168.1.50")
+        self.assertEqual(
+            pages,
+            [
+                ("Page 1", [("Fader", 0, 1, 0)]),
+                ("Spot", [("Spot 1", 1, 2, 255)]),
+            ],
+        )
+
+        legacy_ip, legacy_pages = m.parse_state_data({
+            "faders": [{"channel": 3, "value": 120}],
+        })
+        self.assertEqual(legacy_ip, "127.0.0.1")
+        self.assertEqual(legacy_pages, [("Page 1", [("Fader", 0, 3, 120)])])
+
+    def test_parse_invalid_cases(self):
+        bad_cases = [
+            [],
+            {},
+            {"pages": []},
+            {"pages": [{"faders": []}], "faders": []},
+            {"target_ip": "bad-ip", "faders": []},
+            {"faders": [{"channel": True}]},
+            {"faders": [{"channel": 513}]},
+            {"faders": [{"name": 123, "channel": 1}]},
+            {"faders": [{"channel": 1, "extra": 1}]},
+            {"pages": [{"name": 1, "faders": []}]},
+            {"pages": [{"faders": [], "extra": 1}]},
+        ]
+        for case in bad_cases:
+            with self.assertRaises(ValueError):
+                m.parse_state_data(case)
+
+    def test_save_and_load_state_file_utf8(self):
+        pages = [
+            {
+                "name": "上手",
+                "faders": [{"name": "下手スポット", "universe": 1, "channel": 12, "value": 200}],
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state.json")
+            m.save_state_file(path, "192.168.10.20", pages)
+            with open(path, "r", encoding="utf-8") as f:
+                raw = f.read()
+            self.assertIn("下手スポット", raw)
+            ip, loaded = m.load_state_file(path)
+            self.assertEqual(ip, "192.168.10.20")
+            self.assertEqual(loaded, [("上手", [("下手スポット", 1, 12, 200)])])
+
+
+class TestUiAndPages(unittest.TestCase):
+    def setUp(self):
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.app = m.App(self.root)
+
+    def tearDown(self):
+        self.app.stop()
+        self.root.destroy()
+
+    def test_target_ip_return_event(self):
+        self.app.ip_var.set(" 192.168.1.99 ")
+        self.app.apply_ip(None)
+        self.assertEqual(self.app.ip_var.get(), "192.168.1.99")
+        self.assertEqual(self.app.sender.get_status(), ("192.168.1.99", None))
+
+    def test_fader_name_and_address_spinboxes(self):
+        self.app.add_fader()
+        fader = self.app.pages[0].faders[0]
+
+        fader.name_var.set("Wash L")
+        self.assertEqual(fader.frame.cget("text"), "Wash L")
+        fader.name_var.set("   ")
+        fader.name_committed()
+        self.assertEqual(fader.name_var.get(), "Fader")
+        self.assertEqual(fader.frame.cget("text"), "Fader")
+
+        fader.value_spinbox.event_generate("<<Increment>>")
+        fader.value_spinbox.event_generate("<<Increment>>")
+        self.root.update()
+        self.assertEqual(
+            (fader.value_var.get(), int(fader.scale.get()), self.app.sender.universes[0][0]),
+            ("2", 2, 2),
+        )
+
+        fader.value_spinbox.event_generate("<<Decrement>>")
+        self.root.update()
+        self.assertEqual(self.app.sender.universes[0][0], 1)
+
+        fader.channel_spinbox.event_generate("<<Increment>>")
+        self.root.update()
+        self.assertEqual((fader.universe_var.get(), fader.channel_var.get()), ("0", "2"))
+        self.assertEqual(self.app.sender.universes[0][0], 0)
+        self.assertEqual(self.app.sender.universes[0][1], 1)
+
+        fader.universe_spinbox.event_generate("<<Increment>>")
+        self.root.update()
+        self.assertEqual((fader.universe_var.get(), fader.channel_var.get()), ("1", "2"))
+        self.assertEqual(self.app.sender.universes[0][1], 0)
+        self.assertEqual(self.app.sender.universes[1][1], 1)
+
+    def test_pages_and_json_roundtrip(self):
+        self.assertEqual(str(self.app.delete_page_btn.cget("state")), "disabled")
+
+        self.app.add_fader()
+        f1 = self.app.pages[0].faders[0]
+        f1.scale_changed("100")
+
+        self.app.add_page()
+        self.assertEqual(len(self.app.pages), 2)
+        self.assertEqual(str(self.app.delete_page_btn.cget("state")), "normal")
+        self.app.page_name_var.set("Spot")
+        self.app.rename_current_page()
+
+        self.app.add_fader()
+        f2 = self.app.pages[1].faders[0]
+        f2.name_var.set("Spot 1")
+        f2.channel_var.set("2")
+        f2.address_changed()
+        f2.scale_changed("220")
+
+        app2 = m.App(self.root)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "roundtrip.json")
+                with patch("artnet_sender.main.filedialog.asksaveasfilename", return_value=path):
+                    self.app.export_json()
+
+                bad_path = os.path.join(tmp, "bad.json")
+                with open(bad_path, "w", encoding="utf-8") as f:
+                    f.write("{broken")
+
+                app2.add_fader()
+                app2.pages[0].faders[0].scale_changed("55")
+                with (
+                    patch("artnet_sender.main.filedialog.askopenfilename", return_value=bad_path),
+                    patch("artnet_sender.main.messagebox.showerror") as mock_err,
+                ):
+                    app2.import_json()
+                    mock_err.assert_called_once()
+                    self.assertEqual(app2.sender.universes[0][0], 55)
+
+                with patch("artnet_sender.main.filedialog.askopenfilename", return_value=path):
+                    app2.import_json()
+
+                self.assertEqual([p.name for p in app2.pages], ["Page 1", "Spot"])
+                self.assertEqual(app2.sender.universes[0][0], 100)
+                self.assertEqual(app2.sender.universes[0][1], 220)
+                self.assertEqual(app2.pages[1].faders[0].to_dict()["name"], "Spot 1")
+        finally:
+            app2.stop()
+
+        with patch("artnet_sender.main.messagebox.askyesno", return_value=True):
+            self.app.delete_current_page()
+        self.assertEqual(len(self.app.pages), 1)
+        self.assertEqual(str(self.app.delete_page_btn.cget("state")), "disabled")
+
+
+if __name__ == "__main__":
+    unittest.main()

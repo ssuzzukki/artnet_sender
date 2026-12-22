@@ -1,8 +1,163 @@
+import ipaddress
+import json
 import socket
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import filedialog, messagebox, ttk
+
+
+MAX_UNIVERSE = 32767
+MIN_CHANNEL = 1
+MAX_CHANNEL = 512
+MAX_DMX_VALUE = 255
+DEFAULT_FADER_NAME = "Fader"
+DEFAULT_PAGE_NAME = "Page 1"
+
+
+def validate_ipv4(ip):
+    cleaned = ip.strip()
+    try:
+        return str(ipaddress.IPv4Address(cleaned))
+    except ipaddress.AddressValueError as exc:
+        raise ValueError(f"Invalid IPv4 address: {cleaned or '(empty)'}") from exc
+
+
+def validate_int_range(value, name, min_value, max_value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer.")
+    if not (min_value <= value <= max_value):
+        raise ValueError(f"{name} must be between {min_value} and {max_value}.")
+    return value
+
+
+def _parse_fader_list(raw_faders, prefix="faders"):
+    if not isinstance(raw_faders, list):
+        raise ValueError(f"'{prefix}' must be a list.")
+
+    faders = []
+    for index, item in enumerate(raw_faders):
+        if not isinstance(item, dict):
+            raise ValueError(f"{prefix}[{index}] must be an object.")
+
+        unknown_item = set(item.keys()) - {"name", "universe", "channel", "value"}
+        if unknown_item:
+            raise ValueError(
+                f"{prefix}[{index}] has unknown key(s): {', '.join(sorted(unknown_item))}"
+            )
+
+        if "channel" not in item:
+            raise ValueError(f"{prefix}[{index}]: 'channel' is required.")
+
+        raw_name = item.get("name", DEFAULT_FADER_NAME)
+        if not isinstance(raw_name, str):
+            raise ValueError(f"{prefix}[{index}].name must be a string.")
+        name = raw_name.strip() or DEFAULT_FADER_NAME
+
+        universe = validate_int_range(
+            item.get("universe", 0),
+            f"{prefix}[{index}].universe",
+            0,
+            MAX_UNIVERSE,
+        )
+        channel = validate_int_range(
+            item["channel"],
+            f"{prefix}[{index}].channel",
+            MIN_CHANNEL,
+            MAX_CHANNEL,
+        )
+        value = validate_int_range(
+            item.get("value", 0),
+            f"{prefix}[{index}].value",
+            0,
+            MAX_DMX_VALUE,
+        )
+        faders.append((name, universe, channel, value))
+
+    return faders
+
+
+def parse_state_data(data):
+    """Validate and normalize imported JSON state into (target_ip, page_specs)."""
+    if not isinstance(data, dict):
+        raise ValueError("JSON root must be an object.")
+
+    unknown_root = set(data.keys()) - {"target_ip", "pages", "faders"}
+    if unknown_root:
+        raise ValueError(f"Unknown key(s) in root: {', '.join(sorted(unknown_root))}")
+
+    raw_ip = data.get("target_ip", "127.0.0.1")
+    if not isinstance(raw_ip, str):
+        raise ValueError("target_ip must be a string.")
+    target_ip = validate_ipv4(raw_ip)
+
+    has_pages = "pages" in data
+    has_faders = "faders" in data
+
+    if has_pages and has_faders:
+        raise ValueError("Specify either 'pages' or 'faders', not both.")
+    if not has_pages and not has_faders:
+        raise ValueError("'pages' (or 'faders') is required.")
+
+    if has_faders:
+        return target_ip, [(DEFAULT_PAGE_NAME, _parse_fader_list(data["faders"], "faders"))]
+
+    raw_pages = data["pages"]
+    if not isinstance(raw_pages, list):
+        raise ValueError("'pages' must be a list.")
+    if not raw_pages:
+        raise ValueError("'pages' must contain at least one page.")
+
+    pages = []
+    for index, page_item in enumerate(raw_pages):
+        if not isinstance(page_item, dict):
+            raise ValueError(f"pages[{index}] must be an object.")
+
+        unknown_page = set(page_item.keys()) - {"name", "faders"}
+        if unknown_page:
+            raise ValueError(
+                f"pages[{index}] has unknown key(s): {', '.join(sorted(unknown_page))}"
+            )
+
+        default_name = f"Page {index + 1}"
+        raw_page_name = page_item.get("name", default_name)
+        if not isinstance(raw_page_name, str):
+            raise ValueError(f"pages[{index}].name must be a string.")
+        page_name = raw_page_name.strip() or default_name
+
+        if "faders" not in page_item:
+            raise ValueError(f"pages[{index}]: 'faders' is required.")
+
+        page_faders = _parse_fader_list(page_item["faders"], f"pages[{index}].faders")
+        pages.append((page_name, page_faders))
+
+    return target_ip, pages
+
+
+def load_state_file(path):
+    with open(path, "r", encoding="utf-8") as file:
+        data = json.load(file)
+    return parse_state_data(data)
+
+
+def build_state_data(target_ip, pages):
+    return {
+        "target_ip": validate_ipv4(target_ip),
+        "pages": [
+            {
+                "name": page["name"],
+                "faders": [dict(fader) for fader in page["faders"]],
+            }
+            for page in pages
+        ],
+    }
+
+
+def save_state_file(path, target_ip, pages):
+    data = build_state_data(target_ip, pages)
+    with open(path, "w", encoding="utf-8") as file:
+        json.dump(data, file, ensure_ascii=False, indent=2)
+        file.write("\n")
 
 
 # =========================
@@ -14,6 +169,7 @@ class ArtNetSender:
 
     def __init__(self):
         self.target_ip = "127.0.0.1"
+        self.last_error = None
 
         self.sock = socket.socket(
             socket.AF_INET,
@@ -33,16 +189,48 @@ class ArtNetSender:
         self.thread.start()
 
     def set_ip(self, ip):
-        self.target_ip = ip
+        validated = validate_ipv4(ip)
+
+        with self.lock:
+            self.target_ip = validated
+            self.last_error = None
+
+        return validated
+
+    def load_state(self, target_ip, faders):
+        validated = validate_ipv4(target_ip)
+        new_universes = {}
+
+        for universe, channel, value in faders:
+            if not (0 <= universe <= MAX_UNIVERSE):
+                continue
+            if not (MIN_CHANNEL <= channel <= MAX_CHANNEL):
+                continue
+
+            clamped = max(0, min(MAX_DMX_VALUE, value))
+            if universe not in new_universes:
+                new_universes[universe] = bytearray(512)
+            new_universes[universe][channel - 1] = clamped
+
+        with self.lock:
+            self.target_ip = validated
+            self.last_error = None
+            self.universes = new_universes
+
+        return validated
+
+    def get_status(self):
+        with self.lock:
+            return self.target_ip, self.last_error
 
     def set_value(self, universe, channel, value):
-        if not (0 <= universe <= 32767):
+        if not (0 <= universe <= MAX_UNIVERSE):
             return
 
-        if not (1 <= channel <= 512):
+        if not (MIN_CHANNEL <= channel <= MAX_CHANNEL):
             return
 
-        value = max(0, min(255, value))
+        value = max(0, min(MAX_DMX_VALUE, value))
 
         with self.lock:
             if universe not in self.universes:
@@ -86,31 +274,48 @@ class ArtNetSender:
         while self.running:
 
             with self.lock:
+                target_ip = self.target_ip
                 universes_copy = {
                     k: bytes(v)
                     for k, v in self.universes.items()
                 }
 
-            for universe, dmx in universes_copy.items():
+            if universes_copy:
+                send_error = None
 
-                packet = self.make_packet(
-                    universe,
-                    dmx
-                )
+                for universe, dmx in universes_copy.items():
 
-                try:
-                    self.sock.sendto(
-                        packet,
-                        (self.target_ip, self.PORT)
+                    packet = self.make_packet(
+                        universe,
+                        dmx
                     )
-                except Exception:
-                    pass
+
+                    try:
+                        self.sock.sendto(
+                            packet,
+                            (target_ip, self.PORT)
+                        )
+                    except OSError as exc:
+                        send_error = f"Send failed ({target_ip}:{self.PORT}): {exc}"
+                        break
+
+                with self.lock:
+                    if self.target_ip == target_ip:
+                        self.last_error = send_error
 
             # 40Hz
             time.sleep(0.025)
 
     def stop(self):
+        if not self.running:
+            return
         self.running = False
+        if self.thread.is_alive() and threading.current_thread() is not self.thread:
+            self.thread.join(timeout=0.5)
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
 
 # =========================
@@ -119,13 +324,29 @@ class ArtNetSender:
 
 class Fader:
 
-    def __init__(self, parent, sender):
+    def __init__(
+        self,
+        parent,
+        sender,
+        name=DEFAULT_FADER_NAME,
+        universe=0,
+        channel=1,
+        value=0,
+        on_remove=None,
+    ):
 
         self.sender = sender
+        self.on_remove = on_remove
+
+        initial_name = name.strip() or DEFAULT_FADER_NAME
+        self.active_universe = universe
+        self.active_channel = channel
+        self.current_value = value
+        self._last_sent_value = value
 
         self.frame = ttk.LabelFrame(
             parent,
-            text="Fader"
+            text=initial_name
         )
 
         self.frame.pack(
@@ -134,62 +355,120 @@ class Fader:
             pady=5
         )
 
-        self.universe_var = tk.StringVar(value="0")
-        self.channel_var = tk.StringVar(value="1")
-        self.value_var = tk.StringVar(value="0")
+        self.name_var = tk.StringVar(value=initial_name)
+        self.universe_var = tk.StringVar(value=str(universe))
+        self.channel_var = tk.StringVar(value=str(channel))
+        self.value_var = tk.StringVar(value=str(value))
+
+        self.name_var.trace_add("write", self._update_frame_title)
+
+        ttk.Label(
+            self.frame,
+            text="Name"
+        ).pack()
+
+        self.name_entry = ttk.Entry(
+            self.frame,
+            width=10,
+            textvariable=self.name_var
+        )
+        self.name_entry.pack()
+
+        self.name_entry.bind(
+            "<Return>",
+            self.name_committed
+        )
+
+        self.name_entry.bind(
+            "<FocusOut>",
+            self.name_committed
+        )
 
         ttk.Label(
             self.frame,
             text="Universe"
         ).pack()
 
-        self.universe_entry = ttk.Entry(
+        self.universe_spinbox = ttk.Spinbox(
             self.frame,
-            width=6,
-            textvariable=self.universe_var
+            from_=0,
+            to=MAX_UNIVERSE,
+            width=5,
+            justify="center",
+            textvariable=self.universe_var,
+            command=self.address_changed
         )
-        self.universe_entry.pack()
+        self.universe_spinbox.pack()
+
+        self.universe_spinbox.bind(
+            "<Return>",
+            self.address_changed
+        )
+
+        self.universe_spinbox.bind(
+            "<FocusOut>",
+            self.address_changed
+        )
 
         ttk.Label(
             self.frame,
             text="Channel"
         ).pack()
 
-        self.channel_entry = ttk.Entry(
+        self.channel_spinbox = ttk.Spinbox(
             self.frame,
-            width=6,
-            textvariable=self.channel_var
+            from_=MIN_CHANNEL,
+            to=MAX_CHANNEL,
+            width=5,
+            justify="center",
+            textvariable=self.channel_var,
+            command=self.address_changed
         )
-        self.channel_entry.pack()
+        self.channel_spinbox.pack()
+
+        self.channel_spinbox.bind(
+            "<Return>",
+            self.address_changed
+        )
+
+        self.channel_spinbox.bind(
+            "<FocusOut>",
+            self.address_changed
+        )
 
         self.scale = tk.Scale(
             self.frame,
-            from_=255,
+            from_=MAX_DMX_VALUE,
             to=0,
             orient="vertical",
             length=250,
             command=self.scale_changed
         )
 
+        self.scale.set(value)
+
         self.scale.pack(
             pady=8
         )
 
-        self.value_entry = ttk.Entry(
+        self.value_spinbox = ttk.Spinbox(
             self.frame,
-            width=6,
+            from_=0,
+            to=MAX_DMX_VALUE,
+            width=5,
             justify="center",
-            textvariable=self.value_var
+            textvariable=self.value_var,
+            command=self.spinbox_changed
         )
 
-        self.value_entry.pack()
+        self.value_spinbox.pack()
 
-        self.value_entry.bind(
+        self.value_spinbox.bind(
             "<Return>",
             self.entry_changed
         )
 
-        self.value_entry.bind(
+        self.value_spinbox.bind(
             "<FocusOut>",
             self.entry_changed
         )
@@ -203,60 +482,208 @@ class Fader:
             pady=5
         )
 
-    def send_current_value(self, value):
+    def _update_frame_title(self, *_):
+        title = self.name_var.get().strip() or DEFAULT_FADER_NAME
+        self.frame.configure(text=title)
+
+    def name_committed(self, _=None):
+        normalized = self.name_var.get().strip() or DEFAULT_FADER_NAME
+        if self.name_var.get() != normalized:
+            self.name_var.set(normalized)
+
+    def _parse_address(self):
 
         try:
-            universe = int(
-                self.universe_var.get()
-            )
+            universe = int(self.universe_var.get().strip())
+            channel = int(self.channel_var.get().strip())
+        except ValueError as exc:
+            raise ValueError("Universe and Channel must be integers.") from exc
 
-            channel = int(
-                self.channel_var.get()
-            )
+        if not (0 <= universe <= MAX_UNIVERSE):
+            raise ValueError(f"Universe must be between 0 and {MAX_UNIVERSE}.")
 
-        except ValueError:
-            return
+        if not (MIN_CHANNEL <= channel <= MAX_CHANNEL):
+            raise ValueError(f"Channel must be between {MIN_CHANNEL} and {MAX_CHANNEL}.")
 
+        return universe, channel
+
+    def _send_value(self, value):
         self.sender.set_value(
-            universe,
-            channel,
+            self.active_universe,
+            self.active_channel,
             value
         )
+        self._last_sent_value = value
+
+    def _commit_address(self, show_error=False, sync_current=True):
+
+        try:
+            universe, channel = self._parse_address()
+        except ValueError as exc:
+            if show_error:
+                messagebox.showerror("Invalid Address", str(exc))
+                self.universe_var.set(str(self.active_universe))
+                self.channel_var.set(str(self.active_channel))
+            return False
+
+        if show_error:
+            self.universe_var.set(str(universe))
+            self.channel_var.set(str(channel))
+
+        if (universe, channel) != (self.active_universe, self.active_channel):
+            if self._last_sent_value > 0:
+                self.sender.set_value(
+                    self.active_universe,
+                    self.active_channel,
+                    0
+                )
+
+            self.active_universe = universe
+            self.active_channel = channel
+            self._last_sent_value = 0
+
+            if sync_current and self.current_value > 0:
+                self._send_value(self.current_value)
+
+        return True
+
+    def address_changed(self, _=None):
+        self._commit_address(show_error=True, sync_current=True)
 
     def scale_changed(self, value):
 
         value = int(float(value))
 
-        self.value_var.set(
-            str(value)
-        )
+        if value == self.current_value:
+            return
 
-        self.send_current_value(value)
+        self.current_value = value
+        self.value_var.set(str(value))
 
-    def entry_changed(self, _):
+        if self._commit_address(show_error=False, sync_current=False):
+            self._send_value(value)
+
+    def spinbox_changed(self):
+        self.entry_changed()
+
+    def entry_changed(self, _=None):
 
         try:
             value = int(
                 self.value_var.get()
             )
         except ValueError:
+            self.value_var.set(str(self.current_value))
             return
 
         value = max(
             0,
-            min(255, value)
+            min(MAX_DMX_VALUE, value)
         )
 
         self.value_var.set(
             str(value)
         )
 
+        if value == self.current_value:
+            self._commit_address(show_error=False, sync_current=True)
+            return
+
+        self.current_value = value
         self.scale.set(value)
 
-        self.send_current_value(value)
+        if self._commit_address(show_error=False, sync_current=False):
+            self._send_value(value)
 
     def remove(self):
         self.frame.destroy()
+        if self.on_remove is not None:
+            self.on_remove(self)
+
+    def to_dict(self):
+        self.name_committed()
+        self._commit_address(show_error=False, sync_current=True)
+        self.entry_changed()
+        return {
+            "name": self.name_var.get().strip() or DEFAULT_FADER_NAME,
+            "universe": self.active_universe,
+            "channel": self.active_channel,
+            "value": self.current_value,
+        }
+
+
+# =========================
+# Fader Page
+# =========================
+
+class FaderPage:
+
+    def __init__(self, notebook, sender, name=DEFAULT_PAGE_NAME):
+        self.notebook = notebook
+        self.sender = sender
+        self.name = name.strip() or DEFAULT_PAGE_NAME
+        self.faders = []
+
+        self.container = ttk.Frame(notebook)
+        self.canvas = tk.Canvas(self.container)
+        scrollbar = ttk.Scrollbar(
+            self.container,
+            orient="horizontal",
+            command=self.canvas.xview
+        )
+        self.canvas.configure(xscrollcommand=scrollbar.set)
+
+        scrollbar.pack(side="bottom", fill="x")
+        self.canvas.pack(side="top", fill="both", expand=True)
+
+        self.fader_frame = ttk.Frame(self.canvas)
+        self.window_id = self.canvas.create_window(
+            (0, 0),
+            window=self.fader_frame,
+            anchor="nw"
+        )
+        self.fader_frame.bind("<Configure>", self.update_scrollregion)
+
+        self.notebook.add(self.container, text=self.name)
+
+    def update_scrollregion(self, _=None):
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def set_name(self, name):
+        self.name = name.strip() or DEFAULT_PAGE_NAME
+        self.notebook.tab(self.container, text=self.name)
+
+    def add_fader(self, name=DEFAULT_FADER_NAME, universe=0, channel=1, value=0):
+        fader = Fader(
+            self.fader_frame,
+            self.sender,
+            name=name,
+            universe=universe,
+            channel=channel,
+            value=value,
+            on_remove=self.remove_fader
+        )
+        self.faders.append(fader)
+        self.update_scrollregion()
+        return fader
+
+    def remove_fader(self, fader):
+        if fader in self.faders:
+            self.faders.remove(fader)
+        self.update_scrollregion()
+
+    def destroy(self):
+        for fader in list(self.faders):
+            fader.frame.destroy()
+        self.faders.clear()
+        self.notebook.forget(self.container)
+        self.container.destroy()
+
+    def to_dict(self):
+        return {
+            "name": self.name,
+            "faders": [fader.to_dict() for fader in self.faders],
+        }
 
 
 # =========================
@@ -271,8 +698,13 @@ class App:
         self.root.title("Simple ArtNet Sender")
 
         self.sender = ArtNetSender()
+        self.pages = []
+        self._status_job = None
 
         self.build_ui()
+        self._create_page(DEFAULT_PAGE_NAME)
+        self._update_page_controls()
+        self._poll_status()
 
     def build_ui(self):
 
@@ -280,7 +712,7 @@ class App:
         top.pack(
             fill="x",
             padx=8,
-            pady=8
+            pady=(8, 4)
         )
 
         ttk.Label(
@@ -292,14 +724,16 @@ class App:
             value="127.0.0.1"
         )
 
-        ttk.Entry(
+        self.ip_entry = ttk.Entry(
             top,
             width=20,
             textvariable=self.ip_var
-        ).pack(
+        )
+        self.ip_entry.pack(
             side="left",
             padx=4
         )
+        self.ip_entry.bind("<Return>", self.apply_ip)
 
         ttk.Button(
             top,
@@ -316,70 +750,246 @@ class App:
             padx=20
         )
 
-        # Scroll Area
-
-        self.canvas = tk.Canvas(
-            self.root
+        ttk.Button(
+            top,
+            text="Import JSON",
+            command=self.import_json
+        ).pack(
+            side="left"
         )
 
-        scrollbar = ttk.Scrollbar(
+        ttk.Button(
+            top,
+            text="Export JSON",
+            command=self.export_json
+        ).pack(
+            side="left",
+            padx=(4, 0)
+        )
+
+        page_bar = ttk.Frame(self.root)
+        page_bar.pack(
+            fill="x",
+            padx=8,
+            pady=(0, 4)
+        )
+
+        ttk.Label(
+            page_bar,
+            text="Page"
+        ).pack(side="left")
+
+        self.page_name_var = tk.StringVar()
+
+        self.page_name_entry = ttk.Entry(
+            page_bar,
+            width=16,
+            textvariable=self.page_name_var
+        )
+        self.page_name_entry.pack(
+            side="left",
+            padx=4
+        )
+        self.page_name_entry.bind("<Return>", self.rename_current_page)
+
+        ttk.Button(
+            page_bar,
+            text="Rename",
+            command=self.rename_current_page
+        ).pack(side="left")
+
+        ttk.Button(
+            page_bar,
+            text="+ Page",
+            command=self.add_page
+        ).pack(
+            side="left",
+            padx=(16, 4)
+        )
+
+        self.delete_page_btn = ttk.Button(
+            page_bar,
+            text="Delete Page",
+            command=self.delete_current_page
+        )
+        self.delete_page_btn.pack(side="left")
+
+        self.status_var = tk.StringVar()
+
+        self.status_label = ttk.Label(
             self.root,
-            orient="horizontal",
-            command=self.canvas.xview
+            textvariable=self.status_var,
+            anchor="w"
+        )
+        self.status_label.pack(
+            fill="x",
+            padx=8,
+            pady=(0, 4)
         )
 
-        self.canvas.configure(
-            xscrollcommand=scrollbar.set
-        )
+        self._refresh_status()
 
-        scrollbar.pack(
-            side="bottom",
-            fill="x"
-        )
+        # Notebook Pages
 
-        self.canvas.pack(
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(
             side="top",
             fill="both",
-            expand=True
+            expand=True,
+            padx=8,
+            pady=(0, 8)
         )
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
-        self.fader_frame = ttk.Frame(
-            self.canvas
-        )
+    def _current_page(self):
+        if not self.pages:
+            return None
+        selected = self.notebook.select()
+        for page in self.pages:
+            if str(page.container) == selected:
+                return page
+        return self.pages[0]
 
-        self.window_id = self.canvas.create_window(
-            (0, 0),
-            window=self.fader_frame,
-            anchor="nw"
-        )
+    def _create_page(self, name):
+        page = FaderPage(self.notebook, self.sender, name=name)
+        self.pages.append(page)
+        return page
 
-        self.fader_frame.bind(
-            "<Configure>",
-            self.update_scrollregion
-        )
+    def _next_page_name(self):
+        existing = {page.name for page in self.pages}
+        number = len(self.pages) + 1
+        while f"Page {number}" in existing:
+            number += 1
+        return f"Page {number}"
 
-    def update_scrollregion(self, _):
+    def _update_page_controls(self):
+        page = self._current_page()
+        self.page_name_var.set(page.name if page is not None else "")
+        state = "normal" if len(self.pages) > 1 else "disabled"
+        self.delete_page_btn.configure(state=state)
 
-        self.canvas.configure(
-            scrollregion=self.canvas.bbox("all")
-        )
+    def _on_tab_changed(self, _=None):
+        self._update_page_controls()
 
-    def apply_ip(self):
+    def _refresh_status(self):
+        target_ip, last_error = self.sender.get_status()
+        if last_error:
+            self.status_var.set(last_error)
+            self.status_label.configure(foreground="red")
+        else:
+            self.status_var.set(f"Target: {target_ip}:{ArtNetSender.PORT}")
+            self.status_label.configure(foreground="")
+
+    def _poll_status(self):
+        self._refresh_status()
+        self._status_job = self.root.after(200, self._poll_status)
+
+    def apply_ip(self, _=None):
 
         ip = self.ip_var.get().strip()
 
-        self.sender.set_ip(ip)
+        try:
+            applied_ip = self.sender.set_ip(ip)
+        except ValueError as exc:
+            messagebox.showerror("Invalid IP", str(exc))
+            self._refresh_status()
+            return
+
+        self.ip_var.set(applied_ip)
+        self._refresh_status()
+
+    def add_page(self):
+        page = self._create_page(self._next_page_name())
+        self.notebook.select(page.container)
+        self._update_page_controls()
+
+    def rename_current_page(self, _=None):
+        page = self._current_page()
+        if page is None:
+            return
+        new_name = self.page_name_var.get().strip() or page.name
+        page.set_name(new_name)
+        self._update_page_controls()
+
+    def delete_current_page(self):
+        if len(self.pages) <= 1:
+            return
+        page = self._current_page()
+        if page is None:
+            return
+        if page.faders and not messagebox.askyesno(
+            "Delete Page",
+            f"Delete page '{page.name}'?"
+        ):
+            return
+        self.pages.remove(page)
+        page.destroy()
+        self._update_page_controls()
 
     def add_fader(self):
+        page = self._current_page()
+        if page is None:
+            page = self._create_page(DEFAULT_PAGE_NAME)
+        page.add_fader()
+        self._update_page_controls()
 
-        Fader(
-            self.fader_frame,
-            self.sender
+    def import_json(self):
+        path = filedialog.askopenfilename(
+            title="Import State JSON",
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")]
         )
+        if not path:
+            return
 
-        self.update_scrollregion(None)
+        try:
+            target_ip, page_specs = load_state_file(path)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            messagebox.showerror("Import Failed", str(exc))
+            return
+
+        for page in list(self.pages):
+            page.destroy()
+        self.pages.clear()
+
+        flat_faders = [
+            (universe, channel, value)
+            for _, fader_specs in page_specs
+            for _, universe, channel, value in fader_specs
+        ]
+        applied_ip = self.sender.load_state(target_ip, flat_faders)
+        self.ip_var.set(applied_ip)
+
+        for page_name, fader_specs in page_specs:
+            page = self._create_page(page_name)
+            for name, universe, channel, value in fader_specs:
+                page.add_fader(name=name, universe=universe, channel=channel, value=value)
+
+        if self.pages:
+            self.notebook.select(self.pages[0].container)
+        self._update_page_controls()
+        self._refresh_status()
+
+    def export_json(self):
+        path = filedialog.asksaveasfilename(
+            title="Export State JSON",
+            defaultextension=".json",
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")]
+        )
+        if not path:
+            return
+
+        target_ip, _ = self.sender.get_status()
+        page_dicts = [page.to_dict() for page in self.pages]
+
+        try:
+            save_state_file(path, target_ip, page_dicts)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Export Failed", str(exc))
 
     def stop(self):
+        if self._status_job is not None:
+            self.root.after_cancel(self._status_job)
+            self._status_job = None
         self.sender.stop()
 
 
@@ -391,7 +1001,7 @@ def main():
 
     root = tk.Tk()
 
-    root.geometry("900x500")
+    root.geometry("900x600")
 
     app = App(root)
 

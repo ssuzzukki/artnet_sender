@@ -1,2 +1,1 @@
-def main() -> None:
-    print("Hello from artnet-sender!")
+"""Simple Art-Net DMX sender package."""
