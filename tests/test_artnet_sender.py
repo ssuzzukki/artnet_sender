@@ -1,12 +1,16 @@
 import json
 import os
+from pathlib import Path
 import tempfile
 import time
 import tkinter as tk
+import tomllib
 import unittest
 from unittest.mock import patch
 
+import artnet_sender
 import artnet_sender.main as m
+import artnet_sender.updater as updater
 
 
 class TestArtNetSender(unittest.TestCase):
@@ -252,6 +256,137 @@ class TestUiAndPages(unittest.TestCase):
             self.app.delete_current_page()
         self.assertEqual(len(self.app.pages), 1)
         self.assertEqual(str(self.app.delete_page_btn.cget("state")), "disabled")
+
+
+class TestUpdaterAndBuild(unittest.TestCase):
+    def test_app_version_matches_pyproject(self):
+        pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
+        with open(pyproject_path, "rb") as file:
+            data = tomllib.load(file)
+        self.assertEqual(artnet_sender.__version__, data["project"]["version"])
+        self.assertEqual(m.APP_VERSION, artnet_sender.__version__)
+
+    def test_version_parsing_and_comparison(self):
+        self.assertEqual(updater.parse_version("v0.2.1"), (0, 2, 1))
+        self.assertTrue(updater.is_newer_version("v0.2.0", "0.1.0"))
+        self.assertFalse(updater.is_newer_version("v0.1", "0.1.0"))
+        self.assertFalse(updater.is_newer_version("0.1.0", "0.2.0"))
+        with self.assertRaises(updater.UpdateError):
+            updater.parse_version("invalid")
+
+    def test_parse_release_payload(self):
+        info = updater.parse_release_payload({
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/ssuzzukki/artnet_sender/releases/tag/v0.2.0",
+            "body": "Bug fixes",
+            "assets": [
+                {
+                    "name": "artnet_sender.exe",
+                    "size": 12345,
+                    "browser_download_url": "https://github.com/ssuzzukki/artnet_sender/releases/download/v0.2.0/artnet_sender.exe",
+                }
+            ],
+        })
+        self.assertEqual(info.version, "0.2.0")
+        self.assertEqual(info.asset_size, 12345)
+
+        with self.assertRaises(updater.UpdateError):
+            updater.parse_release_payload({"tag_name": "v0.2.0", "assets": []})
+
+        with self.assertRaises(updater.UpdateError):
+            updater.parse_release_payload({
+                "tag_name": "v0.2.0",
+                "assets": [
+                    {
+                        "name": "artnet_sender.exe",
+                        "browser_download_url": "http://example.com/artnet_sender.exe",
+                    }
+                ],
+            })
+
+    def test_download_executable_validates_mz_and_size(self):
+        class FakeResponse:
+            def __init__(self, data):
+                self._data = data
+                self._offset = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size=-1):
+                if self._offset >= len(self._data):
+                    return b""
+                chunk = self._data[self._offset:self._offset + size]
+                self._offset += len(chunk)
+                return chunk
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "artnet_sender.exe")
+            with patch("artnet_sender.updater.urllib.request.urlopen", return_value=FakeResponse(b"MZdummy_exe")):
+                updater.download_executable("https://example.com/app.exe", dest, expected_size=11)
+            with open(dest, "rb") as file:
+                self.assertEqual(file.read(), b"MZdummy_exe")
+
+            bad_dest = os.path.join(tmp, "bad.exe")
+            with patch("artnet_sender.updater.urllib.request.urlopen", return_value=FakeResponse(b"<html>err</html>")):
+                with self.assertRaises(updater.UpdateError):
+                    updater.download_executable("https://example.com/bad.exe", bad_dest)
+            self.assertFalse(os.path.exists(bad_dest))
+            self.assertFalse(os.path.exists(f"{bad_dest}.part"))
+
+    def test_create_windows_updater_script_utf8_bom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script_path = updater.create_windows_updater_script(script_dir=tmp, pid=4242)
+            with open(script_path, "rb") as file:
+                raw = file.read()
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+            text = raw.decode("utf-8-sig")
+            self.assertIn("Move-Item -LiteralPath $Source -Destination $Target", text)
+            self.assertIn("Start-Process -FilePath $Target", text)
+
+    def test_ui_update_check_source_and_frozen_flows(self):
+        root = tk.Tk()
+        root.withdraw()
+        app = m.App(root)
+        try:
+            release = updater.ReleaseInfo(
+                version="9.9.9",
+                tag_name="v9.9.9",
+                download_url="https://example.com/artnet_sender.exe",
+                asset_name="artnet_sender.exe",
+                asset_size=11,
+                html_url="https://github.com/ssuzzukki/artnet_sender/releases/tag/v9.9.9",
+                notes="New release",
+            )
+
+            app._update_busy = True
+            with (
+                patch("artnet_sender.main.is_frozen_executable", return_value=False),
+                patch("artnet_sender.main.messagebox.showinfo") as mock_info,
+            ):
+                app._on_update_check_done(release, None)
+                mock_info.assert_called_once()
+                self.assertIn("v9.9.9", mock_info.call_args[0][1])
+                self.assertFalse(app._update_busy)
+
+            app._update_busy = True
+            with (
+                patch("artnet_sender.main.is_frozen_executable", return_value=True),
+                patch("artnet_sender.main.messagebox.askyesno", return_value=True),
+                patch("artnet_sender.main.launch_windows_updater") as mock_launch,
+                patch("artnet_sender.main.messagebox.showinfo") as mock_restart_info,
+            ):
+                app._on_update_downloaded("C:/app/artnet_sender.exe", "C:/app/artnet_sender.exe.update", release, None)
+                mock_launch.assert_called_once_with("C:/app/artnet_sender.exe", "C:/app/artnet_sender.exe.update")
+                mock_restart_info.assert_called_once()
+                self.assertTrue(app._is_closing)
+        finally:
+            if not app._is_closing:
+                app.stop()
+                root.destroy()
 
 
 if __name__ == "__main__":

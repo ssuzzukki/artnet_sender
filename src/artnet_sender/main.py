@@ -1,10 +1,22 @@
 import ipaddress
 import json
+import os
 import socket
+import sys
 import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+
+from artnet_sender import __version__ as APP_VERSION
+from artnet_sender.updater import (
+    UpdateError,
+    download_executable,
+    fetch_latest_release,
+    is_frozen_executable,
+    is_newer_version,
+    launch_windows_updater,
+)
 
 
 MAX_UNIVERSE = 32767
@@ -695,11 +707,14 @@ class App:
     def __init__(self, root):
 
         self.root = root
-        self.root.title("Simple ArtNet Sender")
+        self.root.title(f"Simple ArtNet Sender v{APP_VERSION}")
 
         self.sender = ArtNetSender()
         self.pages = []
         self._status_job = None
+        self._is_closing = False
+        self._update_busy = False
+        self._override_status = None
 
         self.build_ui()
         self._create_page(DEFAULT_PAGE_NAME)
@@ -766,6 +781,13 @@ class App:
             side="left",
             padx=(4, 0)
         )
+
+        self.update_btn = ttk.Button(
+            top,
+            text="Update",
+            command=self.check_for_updates
+        )
+        self.update_btn.pack(side="right")
 
         page_bar = ttk.Frame(self.root)
         page_bar.pack(
@@ -872,6 +894,10 @@ class App:
         self._update_page_controls()
 
     def _refresh_status(self):
+        if self._override_status:
+            self.status_var.set(self._override_status)
+            self.status_label.configure(foreground="")
+            return
         target_ip, last_error = self.sender.get_status()
         if last_error:
             self.status_var.set(last_error)
@@ -986,7 +1012,116 @@ class App:
         except (OSError, ValueError) as exc:
             messagebox.showerror("Export Failed", str(exc))
 
+    def _finish_update_ui(self):
+        self._update_busy = False
+        self._override_status = None
+        if not self._is_closing:
+            self.update_btn.configure(state="normal")
+            self._refresh_status()
+
+    def check_for_updates(self):
+        if self._update_busy:
+            return
+        self._update_busy = True
+        self.update_btn.configure(state="disabled")
+        self._override_status = "Checking for updates..."
+        self._refresh_status()
+
+        def worker():
+            release = None
+            error = None
+            try:
+                release = fetch_latest_release(current_version=APP_VERSION)
+            except UpdateError as exc:
+                error = exc
+            if not self._is_closing:
+                self.root.after(0, self._on_update_check_done, release, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_check_done(self, release, error):
+        if self._is_closing:
+            return
+        if error is not None:
+            self._finish_update_ui()
+            messagebox.showerror("Update Check Failed", str(error))
+            return
+
+        if not is_newer_version(release.version, APP_VERSION):
+            self._finish_update_ui()
+            messagebox.showinfo(
+                "Up to Date",
+                f"現在のバージョン (v{APP_VERSION}) は最新です。"
+            )
+            return
+
+        if not is_frozen_executable():
+            self._finish_update_ui()
+            messagebox.showinfo(
+                "Update Available",
+                f"新しいバージョン v{release.version} が公開されています (現在: v{APP_VERSION})。\n"
+                "ソース実行中のため、自動アップデートはビルド済み実行ファイルでのみ利用できます。\n\n"
+                f"{release.html_url}"
+            )
+            return
+
+        notes_preview = f"\n\n{release.notes[:400]}" if release.notes else ""
+        confirmed = messagebox.askyesno(
+            "Update Available",
+            f"新しいバージョン v{release.version} が見つかりました (現在: v{APP_VERSION})。\n"
+            f"ダウンロードして再起動しますか？{notes_preview}"
+        )
+        if not confirmed:
+            self._finish_update_ui()
+            return
+
+        self._start_update_download(release)
+
+    def _start_update_download(self, release):
+        self._override_status = f"Downloading v{release.version}..."
+        self._refresh_status()
+        current_exe = os.path.abspath(sys.executable)
+        new_exe = f"{current_exe}.update"
+
+        def worker():
+            error = None
+            try:
+                download_executable(
+                    release.download_url,
+                    new_exe,
+                    expected_size=release.asset_size,
+                )
+            except UpdateError as exc:
+                error = exc
+            if not self._is_closing:
+                self.root.after(0, self._on_update_downloaded, current_exe, new_exe, release, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_downloaded(self, current_exe, new_exe, release, error):
+        if self._is_closing:
+            return
+        if error is not None:
+            self._finish_update_ui()
+            messagebox.showerror("Update Failed", str(error))
+            return
+
+        try:
+            launch_windows_updater(current_exe, new_exe)
+        except UpdateError as exc:
+            self._finish_update_ui()
+            messagebox.showerror("Update Failed", str(exc))
+            return
+
+        messagebox.showinfo(
+            "Restarting",
+            f"v{release.version} へのアップデート準備が完了しました。アプリを再起動します。"
+        )
+        self.stop()
+        self.root.destroy()
+
     def stop(self):
+        self._is_closing = True
         if self._status_job is not None:
             self.root.after_cancel(self._status_job)
             self._status_job = None

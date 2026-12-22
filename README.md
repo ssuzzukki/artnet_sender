@@ -2,7 +2,13 @@
 Art-Net送信用の簡易的なアプリケーション
 
 ## 起動
-` uv run artnet_sender `  
+- ソースから起動: `uv run artnet_sender`
+- 実行ファイル(.exe)から起動: [GitHub Releases](https://github.com/ssuzzukki/artnet_sender/releases) から `artnet_sender.exe` をダウンロードしてそのまま実行できます. 
+
+## アップデート (.exe 利用時)
+上部の`Update`ボタンをクリックすると, GitHub Releases の最新バージョンを確認します.  
+新しいバージョンがある場合は確認ダイアログのあと自動でダウンロード・置換して再起動します.  
+(オフラインの現場でも起動の妨げにならないよう, ボタン押下時のみ確認を行います.) 
 ## 使い方
 ### 接続
 Target IP欄に送信先のIPアドレスを入力して`Apply`(またはEnter)をクリック.  
@@ -95,3 +101,14 @@ Universeは0, Channelは1から始まります.
 
 ## テスト
 ` uv run python -m unittest discover -s tests `
+
+## 実行ファイル (.exe) のビルドとリリース
+### ローカルビルド
+```powershell
+uv sync --dev
+uv run python scripts/build_exe.py
+```
+ビルドが完了すると `dist/artnet_sender.exe` が生成されます. 
+
+### GitHub Releases での自動ビルド・配布
+`src/artnet_sender/__init__.py` と `pyproject.toml` のバージョンを更新したうえで `v*` タグ (例: `v0.2.0`) をプッシュすると, GitHub Actions (`.github/workflows/release.yml`) がテスト実行後に `artnet_sender.exe` をビルドして GitHub Release に自動公開します.
