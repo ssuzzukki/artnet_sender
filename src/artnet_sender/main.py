@@ -27,6 +27,14 @@ DEFAULT_FADER_NAME = "Fader"
 DEFAULT_PAGE_NAME = "Page 1"
 
 
+def next_fader_address(universe, channel):
+    if channel < MAX_CHANNEL:
+        return universe, channel + 1
+    if universe < MAX_UNIVERSE:
+        return universe + 1, MIN_CHANNEL
+    return MAX_UNIVERSE, MAX_CHANNEL
+
+
 def validate_ipv4(ip):
     cleaned = ip.strip()
     try:
@@ -952,11 +960,28 @@ class App:
         page.destroy()
         self._update_page_controls()
 
+    def _next_fader_address(self, target_page):
+        last_fader = None
+        if target_page.faders:
+            last_fader = target_page.faders[-1]
+        else:
+            for page in reversed(self.pages):
+                if page.faders:
+                    last_fader = page.faders[-1]
+                    break
+
+        if last_fader is None:
+            return 0, MIN_CHANNEL
+
+        last_fader._commit_address(show_error=False, sync_current=True)
+        return next_fader_address(last_fader.active_universe, last_fader.active_channel)
+
     def add_fader(self):
         page = self._current_page()
         if page is None:
             page = self._create_page(DEFAULT_PAGE_NAME)
-        page.add_fader()
+        universe, channel = self._next_fader_address(page)
+        page.add_fader(universe=universe, channel=channel)
         self._update_page_controls()
 
     def import_json(self):

@@ -257,6 +257,37 @@ class TestUiAndPages(unittest.TestCase):
         self.assertEqual(len(self.app.pages), 1)
         self.assertEqual(str(self.app.delete_page_btn.cget("state")), "disabled")
 
+    def test_add_fader_auto_increments_address(self):
+        self.assertEqual(m.next_fader_address(0, 1), (0, 2))
+        self.assertEqual(m.next_fader_address(0, m.MAX_CHANNEL), (1, m.MIN_CHANNEL))
+        self.assertEqual(
+            m.next_fader_address(m.MAX_UNIVERSE, m.MAX_CHANNEL),
+            (m.MAX_UNIVERSE, m.MAX_CHANNEL),
+        )
+
+        self.app.add_fader()
+        self.app.add_fader()
+        p1 = self.app.pages[0]
+        self.assertEqual(
+            [(f.active_universe, f.active_channel) for f in p1.faders],
+            [(0, 1), (0, 2)],
+        )
+
+        self.app.add_page()
+        self.app.add_fader()
+        p2 = self.app.pages[1]
+        self.assertEqual(
+            (p2.faders[0].active_universe, p2.faders[0].active_channel),
+            (0, 3),
+        )
+
+        p2.faders[0].channel_var.set(str(m.MAX_CHANNEL))
+        self.app.add_fader()
+        self.assertEqual(
+            (p2.faders[1].active_universe, p2.faders[1].active_channel),
+            (1, m.MIN_CHANNEL),
+        )
+
 
 class TestUpdaterAndBuild(unittest.TestCase):
     def test_app_version_matches_pyproject(self):
