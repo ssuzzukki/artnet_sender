@@ -375,15 +375,12 @@ class Fader:
         self._last_sent_value = value
         self._showing_address_error = False
 
-        self.frame = ttk.LabelFrame(
-            parent,
-            text=initial_name
-        )
+        self.frame = ttk.LabelFrame(parent, padding=(2, 2))
 
         self.frame.pack(
             side="left",
-            padx=5,
-            pady=5
+            padx=2,
+            pady=4
         )
 
         self.name_var = tk.StringVar(value=initial_name)
@@ -391,19 +388,13 @@ class Fader:
         self.channel_var = tk.StringVar(value=str(channel))
         self.value_var = tk.StringVar(value=str(value))
 
-        self.name_var.trace_add("write", self._update_frame_title)
-
-        ttk.Label(
-            self.frame,
-            text="Name"
-        ).pack()
-
         self.name_entry = ttk.Entry(
             self.frame,
-            width=10,
+            width=8,
+            justify="center",
             textvariable=self.name_var
         )
-        self.name_entry.pack()
+        self.frame.configure(labelwidget=self.name_entry)
 
         self.name_entry.bind(
             "<Return>",
@@ -450,7 +441,7 @@ class Fader:
             self.frame,
             from_=MIN_CHANNEL,
             to=MAX_CHANNEL,
-            width=5,
+            width=4,
             justify="center",
             textvariable=self.channel_var,
             command=self.address_changed
@@ -473,6 +464,9 @@ class Fader:
             to=0,
             orient="vertical",
             length=250,
+            width=12,
+            sliderlength=22,
+            showvalue=False,
             command=self.scale_changed
         )
 
@@ -486,7 +480,7 @@ class Fader:
             self.frame,
             from_=0,
             to=MAX_DMX_VALUE,
-            width=5,
+            width=4,
             justify="center",
             textvariable=self.value_var,
             command=self.spinbox_changed
@@ -508,14 +502,10 @@ class Fader:
             self.frame,
             text="×",
             command=self.remove,
-            width=4
+            width=3
         ).pack(
-            pady=5
+            pady=(4, 2)
         )
-
-    def _update_frame_title(self, *_):
-        title = self.name_var.get().strip() or DEFAULT_FADER_NAME
-        self.frame.configure(text=title)
 
     def name_committed(self, _=None):
         normalized = self.name_var.get().strip() or DEFAULT_FADER_NAME
@@ -683,6 +673,18 @@ class FaderPage:
 
     def update_scrollregion(self, _=None):
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def scroll_x(self, delta):
+        if not delta:
+            return
+        bbox = self.canvas.bbox("all")
+        if not bbox:
+            return
+        content_width = bbox[2] - bbox[0]
+        if content_width <= self.canvas.winfo_width():
+            return
+        units = int(-delta / 120) or (-1 if delta > 0 else 1)
+        self.canvas.xview_scroll(units, "units")
 
     def set_name(self, name):
         self.name = name.strip() or DEFAULT_PAGE_NAME
@@ -886,6 +888,8 @@ class App:
             pady=(0, 8)
         )
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+        self.root.bind("<MouseWheel>", self._on_mousewheel)
+        self.root.bind("<Shift-MouseWheel>", self._on_mousewheel)
 
     def _current_page(self):
         if not self.pages:
@@ -916,6 +920,11 @@ class App:
 
     def _on_tab_changed(self, _=None):
         self._update_page_controls()
+
+    def _on_mousewheel(self, event):
+        page = self._current_page()
+        if page is not None:
+            page.scroll_x(event.delta)
 
     def _refresh_status(self):
         if self._override_status:

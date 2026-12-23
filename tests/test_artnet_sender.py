@@ -171,11 +171,12 @@ class TestUiAndPages(unittest.TestCase):
         fader = self.app.pages[0].faders[0]
 
         fader.name_var.set("Wash L")
-        self.assertEqual(fader.frame.cget("text"), "Wash L")
+        self.assertEqual(str(fader.frame.cget("labelwidget")), str(fader.name_entry))
+        self.assertEqual(fader.name_entry.get(), "Wash L")
         fader.name_var.set("   ")
         fader.name_committed()
         self.assertEqual(fader.name_var.get(), "Fader")
-        self.assertEqual(fader.frame.cget("text"), "Fader")
+        self.assertEqual(fader.name_entry.get(), "Fader")
 
         fader.value_spinbox.event_generate("<<Increment>>")
         fader.value_spinbox.event_generate("<<Increment>>")
@@ -306,6 +307,26 @@ class TestUiAndPages(unittest.TestCase):
 
         self.assertEqual(call_count, 1)
         self.assertEqual(fader.channel_var.get(), "1")
+
+    def test_mousewheel_scrolls_only_when_overflowing(self):
+        page = self.app.pages[0]
+        calls = []
+        with (
+            patch.object(page.canvas, "bbox", return_value=(0, 0, 300, 300)),
+            patch.object(page.canvas, "winfo_width", return_value=800),
+            patch.object(page.canvas, "xview_scroll", side_effect=lambda *a: calls.append(a)),
+        ):
+            page.scroll_x(-120)
+            self.assertEqual(calls, [])
+
+        with (
+            patch.object(page.canvas, "bbox", return_value=(0, 0, 1200, 300)),
+            patch.object(page.canvas, "winfo_width", return_value=800),
+            patch.object(page.canvas, "xview_scroll", side_effect=lambda *a: calls.append(a)),
+        ):
+            page.scroll_x(-120)
+            page.scroll_x(120)
+            self.assertEqual(calls, [(1, "units"), (-1, "units")])
 
 
 class TestUpdaterAndBuild(unittest.TestCase):

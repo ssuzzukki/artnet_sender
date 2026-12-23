@@ -1,6 +1,6 @@
 [project]
 name = "artnet-sender"
-version = "0.1.3"
+version = "0.1.4"
 description = "Simple Art-Net DMX sender application with Tkinter UI"
 readme = "README.md"
 authors = [
