@@ -373,6 +373,7 @@ class Fader:
         self.active_channel = channel
         self.current_value = value
         self._last_sent_value = value
+        self._showing_address_error = False
 
         self.frame = ttk.LabelFrame(
             parent,
@@ -550,10 +551,14 @@ class Fader:
         try:
             universe, channel = self._parse_address()
         except ValueError as exc:
-            if show_error:
-                messagebox.showerror("Invalid Address", str(exc))
-                self.universe_var.set(str(self.active_universe))
-                self.channel_var.set(str(self.active_channel))
+            if show_error and not self._showing_address_error:
+                self._showing_address_error = True
+                try:
+                    self.universe_var.set(str(self.active_universe))
+                    self.channel_var.set(str(self.active_channel))
+                    messagebox.showerror("Invalid Address", str(exc))
+                finally:
+                    self._showing_address_error = False
             return False
 
         if show_error:

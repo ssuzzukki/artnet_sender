@@ -288,6 +288,25 @@ class TestUiAndPages(unittest.TestCase):
             (1, m.MIN_CHANNEL),
         )
 
+    def test_invalid_channel_zero_shows_error_once_on_reentry(self):
+        self.app.add_fader()
+        fader = self.app.pages[0].faders[0]
+        fader.channel_var.set("0")
+
+        call_count = 0
+
+        def fake_showerror(title, msg):
+            nonlocal call_count
+            call_count += 1
+            self.assertEqual(fader.channel_var.get(), "1")
+            fader.address_changed()
+
+        with patch("artnet_sender.main.messagebox.showerror", side_effect=fake_showerror):
+            fader.address_changed()
+
+        self.assertEqual(call_count, 1)
+        self.assertEqual(fader.channel_var.get(), "1")
+
 
 class TestUpdaterAndBuild(unittest.TestCase):
     def test_app_version_matches_pyproject(self):
@@ -376,19 +395,29 @@ class TestUpdaterAndBuild(unittest.TestCase):
             self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
             text = raw.decode("utf-8-sig")
             self.assertIn("Move-Item -LiteralPath $Source -Destination $Target", text)
-            self.assertIn("Start-Process -FilePath $Target", text)
+            self.assertIn("Start-Process -FilePath $Target -WorkingDirectory $targetDir", text)
+            self.assertIn("PYINSTALLER_RESET_ENVIRONMENT", text)
 
     def test_build_clean_env_strips_pyinstaller_vars(self):
         fake_env = {
-            "PATH": "C:\\Windows",
+            "PATH": os.pathsep.join(["C:\\Windows", "C:\\temp\\_MEI123", "C:\\custom\\meipass"]),
             "_MEIPASS2": "C:\\temp\\_MEI123",
             "_PYI_ARCHIVE_FILE": "C:\\app\\artnet_sender.exe",
             "TCL_LIBRARY": "C:\\temp\\_MEI123\\tcl",
             "TK_LIBRARY": "C:\\temp\\_MEI123\\tk",
         }
-        with patch.dict(os.environ, fake_env, clear=True):
+        with (
+            patch.dict(os.environ, fake_env, clear=True),
+            patch.object(updater.sys, "_MEIPASS", "C:\\custom\\meipass", create=True),
+        ):
             cleaned = updater._build_clean_env()
-        self.assertEqual(cleaned, {"PATH": "C:\\Windows"})
+        self.assertEqual(
+            cleaned,
+            {
+                "PATH": "C:\\Windows",
+                "PYINSTALLER_RESET_ENVIRONMENT": "1",
+            },
+        )
 
     def test_ui_update_queue_handles_unexpected_error_and_progress(self):
         root = tk.Tk()

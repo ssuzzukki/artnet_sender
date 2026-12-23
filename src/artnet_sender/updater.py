@@ -194,10 +194,18 @@ def create_windows_updater_script(script_dir=None, pid=None):
         "    [int]$ParentPid\n"
         ")\n"
         "Wait-Process -Id $ParentPid -Timeout 15 -ErrorAction SilentlyContinue\n"
+        "Start-Sleep -Milliseconds 500\n"
+        "$targetDir = Split-Path -Parent $Target\n"
+        "Get-ChildItem Env: | Where-Object {\n"
+        "    $_.Name -like '_MEIPASS*' -or $_.Name -like '_PYI_*' -or $_.Name -in @('TCL_LIBRARY', 'TK_LIBRARY')\n"
+        "} | ForEach-Object {\n"
+        "    Remove-Item -Path ('Env:' + $_.Name) -ErrorAction SilentlyContinue\n"
+        "}\n"
+        "$env:PYINSTALLER_RESET_ENVIRONMENT = '1'\n"
         "for ($i = 0; $i -lt 30; $i++) {\n"
         "    try {\n"
         "        Move-Item -LiteralPath $Source -Destination $Target -Force -ErrorAction Stop\n"
-        "        Start-Process -FilePath $Target\n"
+        "        Start-Process -FilePath $Target -WorkingDirectory $targetDir\n"
         "        Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\n"
         "        exit 0\n"
         "    } catch {\n"
@@ -211,8 +219,21 @@ def create_windows_updater_script(script_dir=None, pid=None):
     return script_path
 
 
+def _is_pyinstaller_temp_path(entry, meipass):
+    normalized = os.path.normcase(os.path.normpath(entry.strip()))
+    if not normalized:
+        return False
+    if meipass:
+        meipass_norm = os.path.normcase(os.path.normpath(meipass))
+        if normalized == meipass_norm or normalized.startswith(meipass_norm + os.sep):
+            return True
+    base_name = os.path.basename(normalized)
+    return base_name.startswith("_mei")
+
+
 def _build_clean_env():
     env = os.environ.copy()
+    meipass = getattr(sys, "_MEIPASS", None)
     for key in list(env.keys()):
         if (
             key.startswith("_MEIPASS")
@@ -220,6 +241,17 @@ def _build_clean_env():
             or key in ("TCL_LIBRARY", "TK_LIBRARY")
         ):
             env.pop(key, None)
+
+    path_value = env.get("PATH")
+    if path_value:
+        cleaned_entries = [
+            entry
+            for entry in path_value.split(os.pathsep)
+            if not _is_pyinstaller_temp_path(entry, meipass)
+        ]
+        env["PATH"] = os.pathsep.join(cleaned_entries)
+
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     return env
 
 
@@ -230,6 +262,7 @@ def launch_windows_updater(current_exe, new_exe, parent_pid=None):
     pid_value = os.getpid() if parent_pid is None else parent_pid
     script_path = create_windows_updater_script(pid=pid_value)
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    target_dir = os.path.dirname(os.path.abspath(current_exe))
 
     try:
         subprocess.Popen(
@@ -249,6 +282,7 @@ def launch_windows_updater(current_exe, new_exe, parent_pid=None):
                 "-ParentPid",
                 str(pid_value),
             ],
+            cwd=target_dir,
             creationflags=creation_flags,
             close_fds=True,
             env=_build_clean_env(),
