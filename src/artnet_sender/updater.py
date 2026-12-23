@@ -120,7 +120,7 @@ def fetch_latest_release(current_version="0.0.0", timeout=10):
     return parse_release_payload(payload)
 
 
-def download_executable(url, dest_path, expected_size=None, timeout=60):
+def download_executable(url, dest_path, expected_size=None, timeout=60, progress_callback=None):
     if not url.startswith("https://"):
         raise UpdateError("Download URL must use HTTPS.")
 
@@ -133,12 +133,20 @@ def download_executable(url, dest_path, expected_size=None, timeout=60):
     total_bytes = 0
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response, open(part_path, "wb") as out:
+            if expected_size is None:
+                headers = getattr(response, "headers", None)
+                header_len = headers.get("Content-Length") if headers else None
+                if header_len and header_len.isdigit():
+                    expected_size = int(header_len)
+
             while True:
                 chunk = response.read(65536)
                 if not chunk:
                     break
                 out.write(chunk)
                 total_bytes += len(chunk)
+                if progress_callback is not None:
+                    progress_callback(total_bytes, expected_size)
 
         if total_bytes == 0:
             raise UpdateError("Downloaded update file is empty.")
@@ -203,6 +211,18 @@ def create_windows_updater_script(script_dir=None, pid=None):
     return script_path
 
 
+def _build_clean_env():
+    env = os.environ.copy()
+    for key in list(env.keys()):
+        if (
+            key.startswith("_MEIPASS")
+            or key.startswith("_PYI_")
+            or key in ("TCL_LIBRARY", "TK_LIBRARY")
+        ):
+            env.pop(key, None)
+    return env
+
+
 def launch_windows_updater(current_exe, new_exe, parent_pid=None):
     if os.name != "nt":
         raise UpdateError("Automatic self-update is only supported on Windows.")
@@ -231,6 +251,7 @@ def launch_windows_updater(current_exe, new_exe, parent_pid=None):
             ],
             creationflags=creation_flags,
             close_fds=True,
+            env=_build_clean_env(),
         )
     except OSError as exc:
         _remove_if_exists(script_path)

@@ -378,6 +378,41 @@ class TestUpdaterAndBuild(unittest.TestCase):
             self.assertIn("Move-Item -LiteralPath $Source -Destination $Target", text)
             self.assertIn("Start-Process -FilePath $Target", text)
 
+    def test_build_clean_env_strips_pyinstaller_vars(self):
+        fake_env = {
+            "PATH": "C:\\Windows",
+            "_MEIPASS2": "C:\\temp\\_MEI123",
+            "_PYI_ARCHIVE_FILE": "C:\\app\\artnet_sender.exe",
+            "TCL_LIBRARY": "C:\\temp\\_MEI123\\tcl",
+            "TK_LIBRARY": "C:\\temp\\_MEI123\\tk",
+        }
+        with patch.dict(os.environ, fake_env, clear=True):
+            cleaned = updater._build_clean_env()
+        self.assertEqual(cleaned, {"PATH": "C:\\Windows"})
+
+    def test_ui_update_queue_handles_unexpected_error_and_progress(self):
+        root = tk.Tk()
+        root.withdraw()
+        app = m.App(root)
+        try:
+            app._update_busy = True
+            app.update_btn.configure(state="disabled")
+            app._override_status = "Checking for updates..."
+            app._update_queue.put(("download_progress", ("0.2.0", 1024 * 1024, 2 * 1024 * 1024)))
+            app._drain_update_queue()
+            self.assertIn("1.0 / 2.0 MB (50%)", app._override_status)
+
+            app._update_queue.put(("check_done", (None, RuntimeError("unexpected boom"))))
+            with patch("artnet_sender.main.messagebox.showerror") as mock_err:
+                app._drain_update_queue()
+                mock_err.assert_called_once()
+                self.assertIn("unexpected boom", mock_err.call_args[0][1])
+                self.assertFalse(app._update_busy)
+                self.assertEqual(str(app.update_btn.cget("state")), "normal")
+        finally:
+            app.stop()
+            root.destroy()
+
     def test_ui_update_check_source_and_frozen_flows(self):
         root = tk.Tk()
         root.withdraw()

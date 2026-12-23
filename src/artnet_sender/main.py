@@ -1,6 +1,7 @@
 import ipaddress
 import json
 import os
+import queue
 import socket
 import sys
 import threading
@@ -33,6 +34,15 @@ def next_fader_address(universe, channel):
     if universe < MAX_UNIVERSE:
         return universe + 1, MIN_CHANNEL
     return MAX_UNIVERSE, MAX_CHANNEL
+
+
+def format_download_progress(version, downloaded, total):
+    dl_mb = downloaded / (1024 * 1024)
+    if total and total > 0:
+        total_mb = total / (1024 * 1024)
+        percent = min(100, int(downloaded * 100 / total))
+        return f"Downloading v{version}... {dl_mb:.1f} / {total_mb:.1f} MB ({percent}%)"
+    return f"Downloading v{version}... {dl_mb:.1f} MB"
 
 
 def validate_ipv4(ip):
@@ -723,6 +733,7 @@ class App:
         self._is_closing = False
         self._update_busy = False
         self._override_status = None
+        self._update_queue = queue.Queue()
 
         self.build_ui()
         self._create_page(DEFAULT_PAGE_NAME)
@@ -914,9 +925,29 @@ class App:
             self.status_var.set(f"Target: {target_ip}:{ArtNetSender.PORT}")
             self.status_label.configure(foreground="")
 
+    def _drain_update_queue(self):
+        while not self._is_closing:
+            try:
+                event, payload = self._update_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            if event == "check_done":
+                release, error = payload
+                self._on_update_check_done(release, error)
+            elif event == "download_progress":
+                version, downloaded, total = payload
+                self._override_status = format_download_progress(version, downloaded, total)
+            elif event == "download_done":
+                current_exe, new_exe, release, error = payload
+                self._on_update_downloaded(current_exe, new_exe, release, error)
+
     def _poll_status(self):
+        self._drain_update_queue()
+        if self._is_closing:
+            return
         self._refresh_status()
-        self._status_job = self.root.after(200, self._poll_status)
+        self._status_job = self.root.after(100, self._poll_status)
 
     def apply_ip(self, _=None):
 
@@ -1057,10 +1088,9 @@ class App:
             error = None
             try:
                 release = fetch_latest_release(current_version=APP_VERSION)
-            except UpdateError as exc:
+            except Exception as exc:
                 error = exc
-            if not self._is_closing:
-                self.root.after(0, self._on_update_check_done, release, error)
+            self._update_queue.put(("check_done", (release, error)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1115,11 +1145,13 @@ class App:
                     release.download_url,
                     new_exe,
                     expected_size=release.asset_size,
+                    progress_callback=lambda done, total: self._update_queue.put(
+                        ("download_progress", (release.version, done, total))
+                    ),
                 )
-            except UpdateError as exc:
+            except Exception as exc:
                 error = exc
-            if not self._is_closing:
-                self.root.after(0, self._on_update_downloaded, current_exe, new_exe, release, error)
+            self._update_queue.put(("download_done", (current_exe, new_exe, release, error)))
 
         threading.Thread(target=worker, daemon=True).start()
 
